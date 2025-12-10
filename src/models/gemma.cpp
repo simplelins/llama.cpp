@@ -24,18 +24,32 @@ llm_build_gemma::llm_build_gemma(const llama_model & model, const llm_graph_para
         cur = build_norm(inpL,
                 model.layers[il].attn_norm, NULL,
                 LLM_NORM_RMS, il);
+        cb(cur, "attn_norm_salt", il);
+        // salt
+        if (model.layers[il].salt_r) {
+            cur = ggml_sub(ctx0, cur, model.layers[il].salt_r);
+        }
         cb(cur, "attn_norm", il);
-
         // self-attention
         {
             // compute Q and K and RoPE them
             ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, cur);
+            if (model.layers[il].salt_rwq) {
+                cb(Qcur, "Qcur_salt", il);
+                Qcur = ggml_add(ctx0, Qcur, model.layers[il].salt_rwq);
+            }
             cb(Qcur, "Qcur", il);
 
             ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur);
+            if (model.layers[il].salt_rwk) {
+                Kcur = ggml_add(ctx0, Kcur, model.layers[il].salt_rwk);
+            }
             cb(Kcur, "Kcur", il);
 
             ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur);
+            if (model.layers[il].salt_rwv) {
+                Vcur = ggml_add(ctx0, Vcur, model.layers[il].salt_rwv);
+            }
             cb(Vcur, "Vcur", il);
 
             Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
@@ -61,7 +75,7 @@ llm_build_gemma::llm_build_gemma(const llama_model & model, const llm_graph_para
 
             cur = build_attn(inp_attn,
                     model.layers[il].wo, NULL,
-                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il);
+                    Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, &model.layers[il], 1.0f, il);
         }
         if (il == n_layer - 1 && inp_out_ids) {
             cur  = ggml_get_rows(ctx0,  cur, inp_out_ids);
@@ -82,7 +96,7 @@ llm_build_gemma::llm_build_gemma(const llama_model & model, const llm_graph_para
                     model.layers[il].ffn_gate, NULL, NULL,
                     model.layers[il].ffn_down, NULL, NULL,
                     NULL,
-                    LLM_FFN_GELU, LLM_FFN_PAR, il);
+                    LLM_FFN_GELU, LLM_FFN_PAR, &model.layers[il], il);
             cb(cur, "ffn_out", il);
         }
         cur = ggml_add(ctx0, cur, sa_out);
@@ -103,8 +117,14 @@ llm_build_gemma::llm_build_gemma(const llama_model & model, const llm_graph_para
     res->t_embd = cur;
 
     // lm_head
+    if (model.layers[0].salt_token_embd) {
+        cur = ggml_sub(ctx0, cur, model.layers[0].salt_token_embd);
+    }
     cur = build_lora_mm(model.output, cur);
 
+    if (model.layers[0].salt_token_embd_prod) {
+        cur = ggml_add(ctx0, cur, model.layers[0].salt_token_embd_prod);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 

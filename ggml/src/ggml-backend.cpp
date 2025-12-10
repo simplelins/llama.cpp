@@ -29,7 +29,9 @@
 
 
 // backend buffer type
-
+std::vector<int64_t> cpu_compute_time;
+std::vector<int64_t> gpu_compute_time;
+std::vector<int64_t> data_transform_time;
 const char * ggml_backend_buft_name(ggml_backend_buffer_type_t buft) {
     GGML_ASSERT(buft);
     return buft->iface.get_name(buft);
@@ -809,6 +811,21 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
         if (src == NULL) {
             continue;
         }
+        // lww
+        if (tensor->op == GGML_OP_MUL_MAT && strncmp("kq_concat", tensor->name, 9) == 0) {
+            int src_backend_id = 1;
+            if (src_backend_id == sched->n_backends - 1) {
+                for (int b = 0; b < src_backend_id; b++) {
+                // if (ggml_backend_supports_op(sched->backends[b], tensor) && ggml_backend_offload_op(sched->backends[b], tensor)) {
+                if (ggml_backend_supports_op(sched->backends[b], tensor)) {
+                    SET_CAUSE(tensor, "1.off");
+                    return b;
+                }
+                }
+            }
+            SET_CAUSE(tensor, "1.wgt%d", i);
+            return src_backend_id;
+        }
         // skip ROPE since the rope freqs tensor is too small to choose a backend based on it
         // not an ideal solution
         if (tensor->op != GGML_OP_ROPE && src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
@@ -863,8 +880,8 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
         }
         if (sched->debug > 1) {
             ggml_backend_t tensor_backend = ggml_backend_sched_get_tensor_backend(sched, node);
-            GGML_LOG_DEBUG("node #%3d (%10.10s): %20.20s (%5.5s) [%5.5s %8.8s] use=%d:", i, ggml_op_name(node->op), node->name,
-                fmt_size(ggml_nbytes(node)), tensor_backend ? ggml_backend_name(tensor_backend) : "NULL", GET_CAUSE(node),
+            GGML_LOG_DEBUG("node #%3d (%10.10s): %20.20s (%5.5s[%4ld, %4ld, %4ld, %4ld]) [%5.5s %s] use=%d:", i, ggml_op_name(node->op), node->name,
+                fmt_size(ggml_nbytes(node)),node->ne[0], node->ne[1], node->ne[2], node->ne[3], tensor_backend ? ggml_backend_name(tensor_backend) : "NULL", GET_CAUSE(node),
                 graph->use_counts[ggml_hash_find(&graph->visited_hash_set, node)]);
             for (int j = 0; j < GGML_MAX_SRC; j++) {
                 struct ggml_tensor * src = node->src[j];
@@ -872,8 +889,8 @@ static void ggml_backend_sched_print_assignments(ggml_backend_sched_t sched, str
                     continue;
                 }
                 ggml_backend_t src_backend = ggml_backend_sched_get_tensor_backend(sched, src);
-                GGML_LOG_DEBUG(" %20.20s (%5.5s) [%5.5s %8.8s]", src->name,
-                    fmt_size(ggml_nbytes(src)), src_backend ? ggml_backend_name(src_backend) : "NULL", GET_CAUSE(src));
+                GGML_LOG_DEBUG(" %20.20s (%5.5s[%4ld, %4ld, %4ld, %4ld]) [%5.5s %s]", src->name,
+                    fmt_size(ggml_nbytes(src)), src->ne[0], src->ne[1], src->ne[2], src->ne[3], src_backend ? ggml_backend_name(src_backend) : "NULL", GET_CAUSE(src));
             }
             GGML_LOG_DEBUG("\n");
         }
@@ -1412,11 +1429,32 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
     return true;
 }
+// 安全的字符串追加函数
+int str_append(char *dest, size_t dest_size, const char *format, ...) {
+  if (!dest || dest_size == 0)
+    return -1;
 
+  // 获取当前字符串长度
+  size_t current_len = strlen(dest);
+  if (current_len >= dest_size)
+    return -1;
+
+  // 计算剩余空间
+  size_t remaining = dest_size - current_len;
+
+  // 使用可变参数
+  va_list args;
+  va_start(args, format);
+  int written = vsnprintf(dest + current_len, remaining, format, args);
+  va_end(args);
+
+  return written;
+}
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
-
+    int64_t each_decode = ggml_time_us(), t_time = 0, g_time = 0, c_time = 0;
+    char buffer[2048] = {0};
     ggml_tensor * prev_ids_tensor = nullptr;
     std::vector<int32_t> ids;
     std::vector<ggml_bitset_t> used_ids;
@@ -1425,7 +1463,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
-
+        int64_t data_transform_start = ggml_time_us();
         // copy the input tensors to the split backend
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
@@ -1548,13 +1586,34 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
             }
         }
-
+        int64_t data_transform_duration = ggml_time_us() - data_transform_start;
+        data_transform_time.push_back(data_transform_duration);
+        t_time += data_transform_duration;
+        str_append(buffer, sizeof(buffer), "%03d:%ld ", split_id, data_transform_duration);
         if (!sched->callback_eval) {
+            int64_t compute_start = ggml_time_us();
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            int64_t compute_duration = ggml_time_us() - compute_start;
+            const char *backend_name = ggml_backend_name(split_backend);
+            struct ggml_tensor *node = split->graph.nodes[0];
+            if (strstr(backend_name, "cpu") != NULL ||
+                strstr(backend_name, "CPU") != NULL ||
+                strstr(backend_name, "ref") != NULL) {
+                cpu_compute_time.push_back(compute_duration);
+                c_time += compute_duration;
+                str_append(buffer, sizeof(buffer), "c:%ld ", compute_duration);
+                // printf("cpu(%20.20s) %ld\n", node->name, compute_duration);
+            } else {
+                gpu_compute_time.push_back(compute_duration);
+                g_time += compute_duration;
+                str_append(buffer, sizeof(buffer), "g:%ld ", compute_duration);
+                // printf("gpu(%20.20s) %ld\n", node->name, compute_duration);
+            }
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
         } else {
+            int64_t compute_start = ggml_time_us();
             // similar to ggml_backend_compare_graph_backend
             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
                 struct ggml_tensor * t = split->graph.nodes[j0];
@@ -1586,6 +1645,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 j0 = j1;
             }
+            int64_t compute_duration = ggml_time_us() - compute_start;
+            const char *backend_name = ggml_backend_name(split_backend);
+            // 检查常见 CPU 后端名称
+            struct ggml_tensor *node = split->graph.nodes[0];
+            if (strstr(backend_name, "cpu") != NULL ||
+                strstr(backend_name, "CPU") != NULL ||
+                strstr(backend_name, "ref") != NULL) {
+                cpu_compute_time.push_back(compute_duration);
+                c_time += compute_duration;
+                str_append(buffer, sizeof(buffer), "c:%ld ", compute_duration);
+                // printf("cpu(%20.20s) %ld\n", node->name, compute_duration);
+            } else {
+                gpu_compute_time.push_back(compute_duration);
+                g_time += compute_duration;
+                str_append(buffer, sizeof(buffer), "g:%ld ", compute_duration);
+                // printf("gpu(%20.20s) %ld\n", node->name, compute_duration);
+            }
         }
 
         // record the event of this copy
@@ -1595,7 +1671,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
     }
-
+    int64_t decode_duration = ggml_time_us() - each_decode;
+    // printf("splits:%d, all:%ld,t:%ld,c:%ld,g:%ld;
+    // %s\n",sched->n_splits,decode_duration,t_time,c_time,g_time, buffer);
     return GGML_STATUS_SUCCESS;
 }
 

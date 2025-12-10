@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
+#include "llama-model.h"
 
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
@@ -842,6 +843,214 @@ ggml_tensor * llm_graph_context::build_ffn(
     return cur;
 }
 
+ggml_tensor * llm_graph_context::build_ffn(
+         ggml_tensor * cur,
+         ggml_tensor * up,
+         ggml_tensor * up_b,
+         ggml_tensor * up_s,
+         ggml_tensor * gate,
+         ggml_tensor * gate_b,
+         ggml_tensor * gate_s,
+         ggml_tensor * down,
+         ggml_tensor * down_b,
+         ggml_tensor * down_s,
+         ggml_tensor * act_scales,
+     llm_ffn_op_type   type_op,
+   llm_ffn_gate_type   type_gate,
+   const llama_layer * layer,
+              size_t   il) const {
+    // Apply FFN salt matrices to the input if available
+    ggml_tensor * mod_cur = cur;
+    // Use shared salt for both ffn_gate and ffn_up
+    if (layer->salt_ffn_gate_up ) {
+        mod_cur = ggml_sub(ctx0, cur, layer->salt_ffn_gate_up);
+        cb(mod_cur, "ffn_gate_up_salt_sub", il);        
+    }
+
+    ggml_tensor * tmp = up ? build_lora_mm(up, mod_cur) : mod_cur;
+    
+    // Restore up path result immediately after matrix multiplication
+    if (up) {
+        if (layer->salt_ffn_up_prod) {
+            cb(tmp, "ffn_up_salt", il);
+            // ggml_tensor * salt_restore = ggml_repeat(ctx0, layer->salt_ffn_up_prod, tmp);
+            tmp = ggml_add(ctx0, tmp, layer->salt_ffn_up_prod);
+            // cb(tmp, "ffn_up_salt_restore", il);
+        }
+    }
+    cb(tmp, "ffn_up", il);
+    if (up_b) {
+        tmp = ggml_add(ctx0, tmp, up_b);
+        cb(tmp, "ffn_up_b", il);
+    }
+
+    if (up_s) {
+        tmp = ggml_mul(ctx0, tmp, up_s);
+        cb(tmp, "ffn_up_s", il);
+    }
+
+    
+
+    if (gate) {
+        switch (type_gate) {
+            case LLM_FFN_SEQ:
+                {
+                    // Apply FFN salt matrices to the input for gate if available
+                    ggml_tensor * mod_cur_gate = tmp;    
+                    if (layer->salt_ffn_gate_up) {        
+                        // Use the same shared salt for gate (already applied to mod_cur)
+                        mod_cur_gate = ggml_sub(ctx0, mod_cur_gate, layer->salt_ffn_gate_up);
+                    }
+                    cur = build_lora_mm(gate, mod_cur_gate);
+                    cb(cur, "ffn_gate_salt", il);
+                    
+                    // Restore gate path result immediately after matrix multiplication
+                    if (layer->salt_ffn_gate_prod) {
+                            cur = ggml_add(ctx0, cur, layer->salt_ffn_gate_prod);                        
+                    }
+                    cb(cur, "ffn_gate", il);
+                } break;
+            case LLM_FFN_PAR:
+                {
+                    // Apply FFN salt matrices to the input for gate if available
+                    ggml_tensor * mod_cur_gate = cur;    
+                    if (layer->salt_ffn_gate_up) {        
+                        // Use the same shared salt for gate (already applied to mod_cur)
+                        mod_cur_gate = mod_cur; // Use the same modif
+                    }
+                    cur = build_lora_mm(gate, mod_cur_gate);
+                    cb(cur, "ffn_gate_salt", il);
+                    // Restore gate path result immediately after matrix multiplication
+                    if (layer->salt_ffn_gate_prod) {
+                        // ggml_tensor * salt_restore = ggml_repeat(ctx0, layer->salt_ffn_gate_prod, cur);
+                        cur = ggml_add(ctx0, cur, layer->salt_ffn_gate_prod);                   
+                    }
+                    cb(cur, "ffn_gate", il);
+                } break;
+        }
+
+        if (gate_b) {
+            cur = ggml_add(ctx0, cur, gate_b);
+            cb(cur, "ffn_gate_b", il);
+        }
+
+        if (gate_s) {
+            cur = ggml_mul(ctx0, cur, gate_s);
+            cb(cur, "ffn_gate_s", il);
+        }
+
+    } else {
+        cur = tmp;
+    }
+
+    switch (type_op) {
+        case LLM_FFN_SILU:
+            if (gate && type_gate == LLM_FFN_PAR) {
+                cur = ggml_swiglu_split(ctx0, cur, tmp);
+                cb(cur, "ffn_swiglu", il);
+                type_gate = LLM_FFN_SEQ;
+            } else {
+                cur = ggml_silu(ctx0, cur);
+                cb(cur, "ffn_silu", il);
+            } break;
+        case LLM_FFN_GELU:
+            if (gate && type_gate == LLM_FFN_PAR) {
+                cur = ggml_geglu_split(ctx0, cur, tmp);
+                cb(cur, "ffn_geglu", il);
+                type_gate = LLM_FFN_SEQ;
+            } else {
+                cur = ggml_gelu(ctx0, cur);
+                cb(cur, "ffn_gelu", il);
+                if (act_scales != NULL) {
+                    cur = ggml_div(ctx0, cur, act_scales);
+                    cb(cur, "ffn_act", il);
+                }
+            } break;
+        case LLM_FFN_RELU:
+            if (gate && type_gate == LLM_FFN_PAR) {
+                cur = ggml_reglu_split(ctx0, cur, tmp);
+                cb(cur, "ffn_reglu", il);
+                type_gate = LLM_FFN_SEQ;
+            } else {
+                cur = ggml_relu(ctx0, cur);
+                cb(cur, "ffn_relu", il);
+            } break;
+        case LLM_FFN_RELU_SQR:
+            {
+                cur = ggml_relu(ctx0, cur);
+                cb(cur, "ffn_relu", il);
+
+                cur = ggml_sqr(ctx0, cur);
+                cb(cur, "ffn_sqr(relu)", il);
+            } break;
+        case LLM_FFN_SWIGLU:
+            {
+                cur = ggml_swiglu(ctx0, cur);
+                cb(cur, "ffn_swiglu", il);
+            } break;
+        case LLM_FFN_GEGLU:
+            {
+                cur = ggml_geglu(ctx0, cur);
+                cb(cur, "ffn_geglu", il);
+            } break;
+        case LLM_FFN_REGLU:
+            {
+                cur = ggml_reglu(ctx0, cur);
+                cb(cur, "ffn_reglu", il);
+            } break;
+        default:
+            GGML_ABORT("fatal error");
+    }
+
+    //expand here so that we can fuse ffn gate
+    ggml_build_forward_expand(gf, cur);
+
+    if (gate && type_gate == LLM_FFN_PAR) {
+        cur = ggml_mul(ctx0, cur, tmp);
+        cb(cur, "ffn_gate_par", il);
+    }
+
+    if (down) { 
+        // Apply FFN salt matrix to the input for down if available
+        ggml_tensor * mod_cur_down = cur;
+        if (layer->salt_ffn_down) {        
+            // Use independent salt for down
+            cb(cur, "ffn_down_salt", il);
+            mod_cur_down = ggml_sub(ctx0, cur, layer->salt_ffn_down);
+        }
+        cur = build_lora_mm(down, mod_cur_down);
+        cb(cur, "ffn_down_prod", il);
+        if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE) {
+            // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
+            ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
+            cb(cur, "ffn_down_set_prec", il);
+        }
+        
+        // Restore down path result immediately after matrix multiplication
+        if (layer->salt_ffn_down_prod) {
+            // ggml_tensor * salt_restore = ggml_repeat(ctx0, layer->salt_ffn_down_prod, cur);
+            cur = ggml_add(ctx0, cur, layer->salt_ffn_down_prod);
+            cb(cur, "ffn_down_salt_restore", il);
+            
+        }
+    }
+
+    if (down_b) {
+        cb(cur, "ffn_down", il);
+    }
+
+    if (down_b) {
+        cur = ggml_add(ctx0, cur, down_b);
+    }
+
+    if (down_s) {
+        cur = ggml_mul(ctx0, cur, down_s);
+        cb(cur, "ffn_down_s", il);
+    }
+
+    return cur;
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -1469,6 +1678,303 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     return cur;
 }
 
+ggml_tensor * llm_graph_context::build_attn_mha(
+         ggml_tensor * q,
+         ggml_tensor * k,
+         ggml_tensor * v,
+         ggml_tensor * kq_b,
+         ggml_tensor * kq_mask,
+         ggml_tensor * sinks,
+         ggml_tensor * v_mla,
+const    llama_layer * layer,
+               float   kq_scale,
+                 int   il) const {
+    const bool v_trans = v->nb[1] > v->nb[2];
+
+    // split the batch into streams if needed
+    const auto n_stream = k->ne[3];
+
+    q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream, n_stream, q->nb[1], q->nb[2], q->nb[3]/n_stream, 0);
+
+    q = ggml_permute(ctx0, q, 0, 2, 1, 3);
+    k = ggml_permute(ctx0, k, 0, 2, 1, 3);
+    v = ggml_permute(ctx0, v, 0, 2, 1, 3);
+
+    ggml_tensor * cur;
+
+    if (cparams.flash_attn && kq_b == nullptr) {
+        GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
+
+        if (v_trans) {
+            v = ggml_transpose(ctx0, v);
+        }
+
+        // this can happen when KV cache is not used (e.g. an embedding model with non-causal attn)
+        if (k->type == GGML_TYPE_F32) {
+            k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+        }
+
+        if (v->type == GGML_TYPE_F32) {
+            v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+        }
+
+        cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
+                                  hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+        cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
+
+        ggml_flash_attn_ext_add_sinks(cur, sinks);
+        ggml_flash_attn_ext_set_prec (cur, GGML_PREC_F32);
+
+        if (v_mla) {
+#if 0
+            // v_mla can be applied as a matrix-vector multiplication with broadcasting across dimension 3 == n_tokens.
+            // However, the code is optimized for dimensions 0 and 1 being large, so this is ineffient.
+            cur = ggml_reshape_4d(ctx0, cur, v_mla->ne[0], 1, n_head, n_tokens);
+            cur = ggml_mul_mat(ctx0, v_mla, cur);
+#else
+            // It's preferable to do the calculation as a matrix-matrix multiplication with n_tokens in dimension 1.
+            // The permutations are noops and only change how the tensor data is interpreted.
+            cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
+            cur = ggml_mul_mat(ctx0, v_mla, cur);
+            cb(cur, "fattn_mla", il);
+            cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
+            cur = ggml_cont(ctx0, cur); // Needed because ggml_reshape_2d expects contiguous inputs.
+#endif
+        }
+
+        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+    } else {
+        // ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
+        
+        // OutAttnMult Implementation
+        // const auto & layer = layers[il];
+        ggml_tensor * kq = nullptr;
+
+        if ( layer->salt_rq && layer->salt_rk && layer->salt_a && layer->salt_b && layer->perm_q && layer->perm_k) {
+            float a = (double)rand() / (double)UINT64_MAX;
+            float b = (double)rand() / (double)UINT64_MAX;
+            ggml_tensor * Rq = ggml_view_3d(ctx0, layer->salt_rq, q->ne[0], q->ne[1], q->ne[2], layer->salt_rq->nb[1],
+                                            layer->salt_rq->nb[2], 0);
+            Rq               = ggml_dup(ctx0, Rq);
+            cb(Rq, "Rq", il);
+            ggml_tensor * q_add = ggml_add(ctx0, q, Rq);
+            // ggml_tensor *a_rq = ggml_view_3d(ctx0, kv_self->AttnMult_aRq_l[il],q->ne[0], q->ne[1], q->ne[2], kv_self->AttnMult_aRq_l[il]->nb[1],        kv_self->AttnMult_aRq_l[il]->nb[2], 0);
+            ggml_tensor * a_rq  = ggml_scale(ctx0, Rq, a);
+            ggml_tensor * q_arq = ggml_concat(ctx0, q_add, a_rq, 1);
+            cb(q_arq, "Q_padding", il);
+            // ggml_tensor *k_copy = ggml_cast(ctx0, k, q->type);
+            ggml_tensor * Rk = ggml_view_3d(ctx0, layer->salt_rk, k->ne[0], 1, k->ne[2], layer->salt_rk->nb[1],
+                                            layer->salt_rk->nb[2], 0);
+            Rk               = ggml_dup(ctx0, Rk);
+            cb(Rk, "Rk", il);
+            ggml_tensor * k_add = ggml_add(ctx0, k, Rk);
+            // ggml_tensor *b_rk = ggml_view_3d(ctx0, kv_self->AttnMult_bRk_l[il], k->ne[0], k->ne[1], k->ne[2], kv_self->AttnMult_bRk_l[il]->nb[1],            kv_self->AttnMult_bRk_l[il]->nb[2], 0);
+            ggml_tensor * b_rk  = ggml_scale(ctx0, Rk, b);
+            ggml_tensor * k_brk = ggml_concat(ctx0, k_add, b_rk, 1);
+            cb(k_brk, "K_padding", il);
+            ggml_tensor * kq_concat = ggml_mul_mat(ctx0, k_brk, q_arq);
+            cb(kq_concat, "kq_concat", il);
+            ggml_mul_mat_set_prec(kq_concat, GGML_PREC_F32);
+            struct ggml_tensor ** parts = (struct ggml_tensor **) malloc(4 * sizeof(struct ggml_tensor *));
+            // 左上部分
+            parts[0] =
+                ggml_view_3d(ctx0, kq_concat, k->ne[1], q->ne[1], q->ne[2], kq_concat->nb[1], kq_concat->nb[2], 0);
+            // 右上部分
+            parts[1] = ggml_view_3d(ctx0, kq_concat, k->ne[1], q->ne[1], q->ne[2], kq_concat->nb[1], kq_concat->nb[2],
+                                    k->ne[1] * kq_concat->nb[0]);
+            // 左下部分
+            parts[2] = ggml_view_3d(ctx0, kq_concat, k->ne[1], q->ne[1], q->ne[2], kq_concat->nb[1], kq_concat->nb[2],
+                                    q->ne[1] * kq_concat->nb[1]);
+            // 右下部分
+            parts[3] = ggml_view_3d(ctx0, kq_concat, k->ne[1], q->ne[1], q->ne[2], kq_concat->nb[1], kq_concat->nb[2],
+                                    k->ne[1] * kq_concat->nb[0] + q->ne[1] * kq_concat->nb[1]);
+            struct ggml_tensor * t0    = ggml_dup(ctx0, parts[0]);
+            struct ggml_tensor * t1    = ggml_dup(ctx0, parts[1]);
+            struct ggml_tensor * t2    = ggml_dup(ctx0, parts[2]);
+            struct ggml_tensor * t3    = ggml_dup(ctx0, parts[3]);
+            ggml_tensor *        Rq_Rk = ggml_scale(ctx0, t3, 1.0f / (a * b));
+            ggml_tensor *        QRk   = ggml_scale(ctx0, t1, 1.0f / b);
+            QRk                        = ggml_sub(ctx0, QRk, Rq_Rk);
+            ggml_tensor * RqK          = ggml_scale(ctx0, t2, 1.0f / a);
+            RqK                        = ggml_sub(ctx0, RqK, Rq_Rk);
+            t0                         = ggml_sub(ctx0, t0, Rq_Rk);
+            t0                         = ggml_sub(ctx0, t0, QRk);
+            t0                         = ggml_sub(ctx0, t0, RqK);
+            kq           = t0;
+            
+            /// free parts
+            { /*
+            // Slice salt_rq and salt_rk to match current sequence lengths
+            // salt_rq is [head_dim, n_ctx_train]
+            // q is [head_dim, N, n_head, 1]
+            int64_t N = q->ne[1]; // Current sequence length for Q
+            int64_t n_kv = k->ne[1]; // Current sequence length for K
+
+            ggml_tensor * salt_rq_sliced = ggml_view_2d(ctx0, layer->salt_rq, layer->salt_rq->ne[0], N, layer->salt_rq->nb[1], 0);
+            ggml_tensor * salt_rk_sliced = ggml_view_2d(ctx0, layer->salt_rk, layer->salt_rk->ne[0], n_kv, layer->salt_rk->nb[1], 0);
+
+            // 1. Prepare Q_e
+            // Q is [head_dim, N, n_head, 1] (after permute)
+            // salt_rq_sliced is [head_dim, N]
+
+            // Q_mod = Q + Rq
+            // Broadcast salt_rq_sliced to Q's shape (n_head, 1)
+            ggml_tensor * salt_rq_broad = ggml_repeat(ctx0, salt_rq_sliced, q);
+            ggml_tensor * q_mod = ggml_add(ctx0, q, salt_rq_broad);
+
+            // salt_rq_a = Rq * a
+            ggml_tensor * salt_rq_a = ggml_scale(ctx0, salt_rq_sliced, ((float*)layer->salt_a->data)[0]);
+            // Broadcast salt_rq_a to Q's shape (n_head, 1)
+            ggml_tensor * salt_rq_a_broad = ggml_repeat(ctx0, salt_rq_a, q);
+
+            // Q_aug = [Q_mod, salt_rq_a] (concatenated along dim 1, sequence length)
+            ggml_tensor * q_aug = ggml_concat(ctx0, q_mod, salt_rq_a_broad, 1); // [head_dim, 2*N, n_head, 1]
+
+            // Permutation skipped for now (effectively identity)
+            ggml_tensor * q_e = q_aug;
+
+            // 2. Prepare K_g
+            // K is [head_dim, n_kv, n_head, 1]
+            // salt_rk_sliced is [head_dim, n_kv]
+
+            // K_mod = K + Rk
+            // Broadcast salt_rk_sliced to K's shape (n_head, 1)
+            ggml_tensor * salt_rk_broad = ggml_repeat(ctx0, salt_rk_sliced, k);
+            ggml_tensor * k_mod = ggml_add(ctx0, k, salt_rk_broad);
+
+            // salt_rk_b = Rk * b
+            ggml_tensor * salt_rk_b = ggml_scale(ctx0, salt_rk_sliced, ((float*)layer->salt_b->data)[0]);
+            // Broadcast salt_rk_b to K's shape (n_head, 1)
+            ggml_tensor * salt_rk_b_broad = ggml_repeat(ctx0, salt_rk_b, k);
+
+            // K_aug = [K_mod, salt_rk_b] (concatenated along dim 1, sequence length)
+            ggml_tensor * k_aug = ggml_concat(ctx0, k_mod, salt_rk_b_broad, 1); // [head_dim, 2*n_kv, n_head, 1]
+
+            // Permutation skipped for now (effectively identity)
+            ggml_tensor * k_g = k_aug;
+
+            // 3. Compute Encrypted KQ
+            // ggml_mul_mat(A, B) computes A^T * B.
+            // K_g is [head_dim, 2*n_kv, n_head, 1]
+            // Q_e is [head_dim, 2*N, n_head, 1]
+            // Result will be [2*n_kv, 2*N, n_head, 1]
+            ggml_tensor * kq_enc = ggml_mul_mat(ctx0, k_g, q_e);
+
+            // 4. Recover KQ
+            // kq_enc is [2*n_kv, 2*N, n_head, 1]
+            // T1: rows 0..n_kv-1, cols 0..N-1
+            // T2: rows 0..n_kv-1, cols N..2N-1
+            // T3: rows n_kv..2n_kv-1, cols 0..N-1
+            // T4: rows n_kv..2n_kv-1, cols N..2N-1
+
+            // ggml_view_4d(ctx, tensor, ne0, ne1, ne2, ne3, nb1, nb2, nb3, offset)
+            // ne0 = rows, ne1 = cols
+            // nb0 = sizeof(type)
+            // nb1 = stride for ne1 (cols) = ne0 * nb0
+            // nb2 = stride for ne2 (n_head) = ne1 * nb1
+            // nb3 = stride for ne3 (1) = ne2 * nb2
+
+            // For kq_enc:
+            // ne[0] = 2*n_kv
+            // ne[1] = 2*N
+            // ne[2] = n_head
+            // ne[3] = 1
+
+            // nb[0] = ggml_element_size(kq_enc)
+            // nb[1] = kq_enc->ne[0] * nb[0]
+            // nb[2] = kq_enc->ne[1] * nb[1]
+            // nb[3] = kq_enc->ne[2] * nb[2]
+
+            ggml_tensor * t1 = ggml_view_4d(ctx0, kq_enc, n_kv, N, kq_enc->ne[2], kq_enc->ne[3], kq_enc->nb[1], kq_enc->nb[2], kq_enc->nb[3], 0);
+            ggml_tensor * t2 = ggml_view_4d(ctx0, kq_enc, n_kv, N, kq_enc->ne[2], kq_enc->ne[3], kq_enc->nb[1], kq_enc->nb[2], kq_enc->nb[3], N * kq_enc->nb[1]);
+            ggml_tensor * t3 = ggml_view_4d(ctx0, kq_enc, n_kv, N, kq_enc->ne[2], kq_enc->ne[3], kq_enc->nb[1], kq_enc->nb[2], kq_enc->nb[3], n_kv * kq_enc->nb[0]);
+            ggml_tensor * t4 = ggml_view_4d(ctx0, kq_enc, n_kv, N, kq_enc->ne[2], kq_enc->ne[3], kq_enc->nb[1], kq_enc->nb[2], kq_enc->nb[3], N * kq_enc->nb[1] + n_kv * kq_enc->nb[0]);
+
+            float a_val = ((float*)layer->salt_a->data)[0];
+            float b_val = ((float*)layer->salt_b->data)[0];
+
+            ggml_tensor * t2_scaled = ggml_scale(ctx0, t2, 1.0f/b_val);
+            ggml_tensor * t3_scaled = ggml_scale(ctx0, t3, 1.0f/a_val);
+            ggml_tensor * t4_scaled = ggml_scale(ctx0, t4, 1.0f/(a_val*b_val));
+
+            kq = ggml_sub(ctx0, t1, t2_scaled);
+            kq = ggml_sub(ctx0, kq, t3_scaled);
+            kq = ggml_add(ctx0, kq, t4_scaled);
+            */
+                    if (0)
+                    { /* code */
+                    }
+            }
+        } else {
+            kq = ggml_mul_mat(ctx0, k, q);// note: this op tends to require high floating point range
+            //       while for some models F16 is enough, for others it is not, so we default to F32 here
+            ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+        }
+
+        cb(kq, "kq", il);        
+
+        if (arch == LLM_ARCH_GROK) {
+            // need to do the following:
+            // multiply by attn_output_multiplier
+            // and then :
+            // kq = 30 * tanh(kq / 30)
+            // before the softmax below
+
+            kq = ggml_tanh(ctx0, ggml_scale(ctx0, kq, hparams.f_attn_out_scale / hparams.f_attn_logit_softcapping));
+            cb(kq, "kq_tanh", il);
+            kq = ggml_scale(ctx0, kq, hparams.f_attn_logit_softcapping);
+            cb(kq, "kq_scaled", il);
+        }
+
+        if (hparams.attn_soft_cap) {
+            kq = ggml_scale(ctx0, kq, 1.0f / hparams.f_attn_logit_softcapping);
+            cb(kq, "kq_scaled_1", il);
+            kq = ggml_tanh (ctx0, kq);
+            cb(kq, "kq_tanh", il);
+            kq = ggml_scale(ctx0, kq, hparams.f_attn_logit_softcapping);
+            cb(kq, "kq_scaled_2", il);
+        }
+
+        if (kq_b) {
+            kq = ggml_add(ctx0, kq, kq_b);
+            cb(kq, "kq_plus_kq_b", il);
+        }
+
+        kq = ggml_soft_max_ext(ctx0, kq, kq_mask, kq_scale, hparams.f_max_alibi_bias);
+        ggml_soft_max_add_sinks(kq, sinks);
+        cb(kq, "kq_soft_max", il);
+
+        if (!v_trans) {
+            // note: avoid this branch
+            v = ggml_cont(ctx0, ggml_transpose(ctx0, v));
+            cb(v, "v_cont", il);
+        }
+
+        ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);
+        cb(kqv, "kqv", il);
+
+        // for MLA with the absorption optimization, we need to "decompress" from MQA back to MHA
+        if (v_mla) {
+            kqv = ggml_mul_mat(ctx0, v_mla, kqv);
+            cb(kqv, "kqv_mla", il);
+        }
+
+        cur = ggml_permute(ctx0, kqv, 0, 2, 1, 3);
+
+        // recombine streams
+        cur = ggml_cont_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
+
+        if (!cparams.offload_kqv) {
+            // all nodes between the KV store and the attention output are run on the CPU
+            ggml_backend_sched_set_tensor_backend(sched, cur, backend_cpu);
+        }
+    }
+
+    ggml_build_forward_expand(gf, cur);
+
+    return cur;
+}
+
 llm_graph_input_attn_no_cache * llm_graph_context::build_attn_inp_no_cache() const {
     auto inp = std::make_unique<llm_graph_input_attn_no_cache>(hparams, cparams);
 
@@ -1622,6 +2128,72 @@ ggml_tensor * llm_graph_context::build_attn(
         if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE) {
             // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
             ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
+        }
+    }
+
+    if (wo_b) {
+        cur = ggml_add(ctx0, cur, wo_b);
+    }
+
+    return cur;
+}
+
+ggml_tensor * llm_graph_context::build_attn(
+        llm_graph_input_attn_kv * inp,
+        ggml_tensor * wo,
+        ggml_tensor * wo_b,
+        ggml_tensor * q_cur,
+        ggml_tensor * k_cur,
+        ggml_tensor * v_cur,
+        ggml_tensor * kq_b,
+        ggml_tensor * sinks,
+        ggml_tensor * v_mla,
+  const llama_layer * layer,
+            float     kq_scale,
+            int       il) const {
+    // these nodes are added to the graph together so that they are not reordered
+    // by doing so, the number of splits in the graph is reduced
+    // expand k later to enable rope fusion which directly writes into k-v cache
+    ggml_build_forward_expand(gf, q_cur);
+    ggml_build_forward_expand(gf, v_cur);
+    ggml_build_forward_expand(gf, k_cur);
+
+    const auto * mctx_cur = inp->mctx;
+
+    // store to KV cache
+    {
+        const auto & k_idxs = inp->get_k_idxs();
+        const auto & v_idxs = inp->get_v_idxs();
+
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il));
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+    }
+
+    const auto & kq_mask = inp->get_kq_mask();
+
+    ggml_tensor * q = q_cur;
+    ggml_tensor * k = mctx_cur->get_k(ctx0, il);
+    ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+
+    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, layer, kq_scale, il);
+    cb(cur, "kqv_out", il);
+
+    if (wo) {
+        if (layer->salt_attn_output) {
+            cur = ggml_sub(ctx0, cur, layer->salt_attn_output);
+            cb(cur, "salt_attn_output", il);
+        }
+        cur = build_lora_mm(wo, cur);
+
+        if (layer->salt_attn_output_prod) {
+            cb(cur, "attn_output_prod", il);
+            cur = ggml_add(ctx0, cur, layer->salt_attn_output_prod);
+        }
+        cb(cur, "attn_output", il);
+        if (arch == LLM_ARCH_GLM4 || arch == LLM_ARCH_GLM4_MOE) {
+            // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
+            ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
+            cb(cur, "attn_set_prec", il);
         }
     }
 

@@ -407,6 +407,37 @@ struct llama_layer {
     struct llama_layer_shortconv shortconv;
 
     struct llama_layer_nextn nextn;
+
+    // salt
+    struct ggml_tensor * salt_r   = nullptr;
+    struct ggml_tensor * salt_rwq = nullptr;
+    struct ggml_tensor * salt_rwk = nullptr;
+    struct ggml_tensor * salt_rwv = nullptr;
+    
+    // ffn salt
+    struct ggml_tensor * salt_ffn_gate_up = nullptr;  // Shared salt for ffn_gate and ffn_up
+    struct ggml_tensor * salt_ffn_down   = nullptr;  // Independent salt for ffn_down
+    
+    // ffn salt products
+    struct ggml_tensor * salt_ffn_gate_prod = nullptr;
+    struct ggml_tensor * salt_ffn_up_prod   = nullptr;
+    struct ggml_tensor * salt_ffn_down_prod = nullptr;
+
+    struct ggml_tensor * salt_attn_output   = nullptr;  // Independent salt for ffn_down
+    struct ggml_tensor * salt_attn_output_prod   = nullptr;  // Independent salt for ffn_down
+    struct ggml_tensor * salt_token_embd   = nullptr;  // Independent salt for ffn_down
+    struct ggml_tensor * salt_token_embd_prod   = nullptr;  // Independent salt for ffn_down
+
+    // OutAttnMult salts
+    struct ggml_tensor * salt_rq = nullptr;
+    struct ggml_tensor * salt_rk = nullptr;
+    struct ggml_tensor * salt_rv = nullptr;
+    struct ggml_tensor * salt_rkq = nullptr;
+    struct ggml_tensor * salt_a = nullptr;
+    struct ggml_tensor * salt_b = nullptr;
+    struct ggml_tensor * perm_q = nullptr;
+    struct ggml_tensor * perm_k = nullptr;
+    
 };
 
 struct llama_model {
@@ -479,6 +510,7 @@ struct llama_model {
     void load_hparams(llama_model_loader & ml);
     void load_vocab  (llama_model_loader & ml);
     bool load_tensors(llama_model_loader & ml); // returns false if cancelled by progress_callback
+    void init_salt_kv(llama_context_params params);
 
     std::string arch_name() const;
     std::string type_name() const;

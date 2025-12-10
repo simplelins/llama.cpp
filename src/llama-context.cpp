@@ -1386,7 +1386,7 @@ void llama_context::output_reorder() {
 //
 
 uint32_t llama_context::graph_max_nodes() const {
-    return std::max<uint32_t>(1024u, 8u*model.n_tensors());
+    return std::max<uint32_t>(1024u, 9u*model.n_tensors());
 }
 
 llm_graph_result * llama_context::get_gf_res_reserve() const {
@@ -1494,7 +1494,7 @@ ggml_status llama_context::graph_compute(
 llm_graph_cb llama_context::graph_get_cb() const {
     return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (il >= 0) {
-            ggml_format_name(cur, "%s-%d", name, il);
+            ggml_format_name(cur, "%s-%04d", name, il);
         } else {
             ggml_set_name(cur, name);
         }
@@ -2298,7 +2298,8 @@ llama_context_params llama_context_default_params() {
         /*.rope_scaling_type           =*/ LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED,
         /*.pooling_type                =*/ LLAMA_POOLING_TYPE_UNSPECIFIED,
         /*.attention_type              =*/ LLAMA_ATTENTION_TYPE_UNSPECIFIED,
-        /*.flash_attn_type             =*/ LLAMA_FLASH_ATTN_TYPE_AUTO,
+        // /*.flash_attn_type             =*/ LLAMA_FLASH_ATTN_TYPE_AUTO,
+        /*.flash_attn_type             =*/ LLAMA_FLASH_ATTN_TYPE_DISABLED,
         /*.rope_freq_base              =*/ 0.0f,
         /*.rope_freq_scale             =*/ 0.0f,
         /*.yarn_ext_factor             =*/ -1.0f,
@@ -2314,7 +2315,7 @@ llama_context_params llama_context_default_params() {
         /*.abort_callback              =*/ nullptr,
         /*.abort_callback_data         =*/ nullptr,
         /*.embeddings                  =*/ false,
-        /*.offload_kqv                 =*/ true,
+        /*.offload_kqv                 =*/ false,
         /*.no_perf                     =*/ true,
         /*.op_offload                  =*/ true,
         /*.swa_full                    =*/ true,
@@ -2376,6 +2377,8 @@ llama_context * llama_init_from_model(
         LLAMA_LOG_WARN("%s: model default pooling_type is [%d], but [%d] was specified\n", __func__,
                        model->hparams.pooling_type, params.pooling_type);
     }
+
+    model->init_salt_kv(params);
 
     try {
         auto * ctx = new llama_context(*model, params);
@@ -2796,18 +2799,27 @@ llama_perf_context_data llama_perf_context(const llama_context * ctx) {
 
     return data;
 }
-
+extern std::vector<int64_t> cpu_compute_time;
+extern std::vector<int64_t> gpu_compute_time;
+extern std::vector<int64_t> data_transform_time;
 void llama_perf_context_print(const llama_context * ctx) {
     const auto data = llama_perf_context(ctx);
 
     const double t_end_ms = 1e-3 * ggml_time_us();
-
+    int64_t cpu_sum = 0, gpu_sum = 0, data_times = 0;
+    for (int64_t x : cpu_compute_time)
+        cpu_sum += x;
+    for (int64_t x : gpu_compute_time)
+        gpu_sum += x;
+    for (int64_t x : data_transform_time)
+        data_times += x;
     LLAMA_LOG_INFO("%s:        load time = %10.2f ms\n", __func__, data.t_load_ms);
     LLAMA_LOG_INFO("%s: prompt eval time = %10.2f ms / %5d tokens (%8.2f ms per token, %8.2f tokens per second)\n",
             __func__, data.t_p_eval_ms, data.n_p_eval, data.t_p_eval_ms / data.n_p_eval, 1e3 / data.t_p_eval_ms * data.n_p_eval);
     LLAMA_LOG_INFO("%s:        eval time = %10.2f ms / %5d runs   (%8.2f ms per token, %8.2f tokens per second)\n",
             __func__, data.t_eval_ms, data.n_eval, data.t_eval_ms / data.n_eval, 1e3 / data.t_eval_ms * data.n_eval);
-    LLAMA_LOG_INFO("%s:       total time = %10.2f ms / %5d tokens\n", __func__, (t_end_ms - data.t_start_ms), (data.n_p_eval + data.n_eval));
+    LLAMA_LOG_INFO("%s:       total time = %10.2f ms / %5d tokens\n", __func__, (t_end_ms - data.t_start_ms), (data.n_p_eval + data.n_eval));  
+    LLAMA_LOG_INFO("%s:       cpu compute time = %10.2f ms cnt:%zu;gpu compute time = %10.2f ms cnt:%zu; data time = %10.2f ms cnt:%zu \n", __func__, cpu_sum/1000.0, cpu_compute_time.size(), gpu_sum/1000.0, gpu_compute_time.size(), data_times/1000.0, data_transform_time.size());
     LLAMA_LOG_INFO("%s:    graphs reused = %10d\n", __func__, data.n_reused);
 }
 

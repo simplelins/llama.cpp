@@ -188,6 +188,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
 
     cudaError_t err = cudaGetDeviceCount(&info.device_count);
+    info.device_count = 1;
     if (err != cudaSuccess) {
         GGML_LOG_ERROR("%s: failed to initialize " GGML_CUDA_NAME ": %s\n", __func__, cudaGetErrorString(err));
         return info;
@@ -3817,7 +3818,168 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
     }
-
+    switch (op->op) {
+        case GGML_OP_NONE:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_VIEW:
+        case GGML_OP_PERMUTE:
+        case GGML_OP_TRANSPOSE:
+            return true;
+        case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT_ID: 
+            {
+                struct ggml_tensor * a = op->src[0];
+                struct ggml_tensor * b = op->src[1];
+                if (a->buffer && ggml_backend_buft_is_cuda_split(a->buffer->buft)) {
+                    if (a->ne[2] > 1 || a->ne[3] > 1) {
+                        return false;
+                    }
+                    // for small weight matrices the active device can end up without any rows, don't use row split in those cases
+                    // this avoids some edge cases (and the performance would not be good anyways)
+                    ggml_backend_cuda_split_buffer_type_context * buft_ctx = (ggml_backend_cuda_split_buffer_type_context *) a->buffer->buft->context;
+                    int64_t row_low;
+                    int64_t row_high;
+                    get_row_split(&row_low, &row_high, a, buft_ctx->tensor_split, dev_ctx->device);
+                    if (row_low == row_high) {
+                        return false;
+                    }
+                }
+                // if (b->type == GGML_TYPE_F16 && a->type != GGML_TYPE_F16) {
+                //     return false;
+                // }
+#ifdef GGML_USE_MUSA
+                const int cc = ggml_cuda_info().devices[dev_ctx->device].cc;
+                if (b->ne[2]*b->ne[3] > 1 && !ggml_is_transposed(a) && !ggml_is_transposed(b)) {
+                    if (GGML_CUDA_CC_IS_QY1(cc) && op->op == GGML_OP_MUL_MAT &&
+                            a->type == GGML_TYPE_F16 && b->type == GGML_TYPE_F16) {
+                        return false;
+                    }
+                    if (GGML_CUDA_CC_IS_QY2(cc) && op->op == GGML_OP_MUL_MAT_ID &&
+                            a->type == GGML_TYPE_Q2_K && b->type == GGML_TYPE_F32) {
+                        return false;
+                    }
+                }
+#endif // GGML_USE_MUSA
+                switch (a->type) {
+                    case GGML_TYPE_F32:
+                    case GGML_TYPE_F16:
+                    case GGML_TYPE_Q4_0:
+                    case GGML_TYPE_Q4_1:
+                    case GGML_TYPE_Q5_0:
+                    case GGML_TYPE_Q5_1:
+                    case GGML_TYPE_Q8_0:
+                    case GGML_TYPE_MXFP4:
+                    case GGML_TYPE_Q2_K:
+                    case GGML_TYPE_Q3_K:
+                    case GGML_TYPE_Q4_K:
+                    case GGML_TYPE_Q5_K:
+                    case GGML_TYPE_Q6_K:
+                    case GGML_TYPE_Q8_K:
+                    case GGML_TYPE_IQ1_M:
+                    case GGML_TYPE_IQ1_S:
+                    case GGML_TYPE_IQ2_S:
+                    case GGML_TYPE_IQ2_XS:
+                    case GGML_TYPE_IQ2_XXS:
+                    case GGML_TYPE_IQ3_S:
+                    case GGML_TYPE_IQ3_XXS:
+                    case GGML_TYPE_IQ4_NL:
+                    case GGML_TYPE_IQ4_XS:
+                    case GGML_TYPE_BF16:
+                        if (strncmp("attn_norm", b->name, 9) == 0 ||
+                            strncmp("K_padding", a->name, 8) == 0 ||
+                            strncmp("Q_padding", b->name, 8) == 0 ||
+                            strncmp("K_padding", b->name, 8) == 0 ||
+                            strncmp("Q_padding", a->name, 8) == 0 ||
+                            strncmp("attn_q.weight", a->name + 6, 11) == 0 ||
+                            strncmp("attn_k.weight", a->name + 6, 11) == 0 ||
+                            strncmp("attn_v.weight", a->name + 6, 11) == 0 ||
+                            strncmp("attn_q.weight", a->name + 7, 11) == 0 ||
+                            strncmp("attn_k.weight", a->name + 7, 11) == 0 ||
+                            strncmp("attn_v.weight", a->name + 7, 11) == 0 ||
+                            strncmp("attn_output.weight", a->name + 6, 11) == 0 ||
+                            strncmp("attn_output.weight", a->name + 7, 11) == 0 ||
+                            strncmp("kqv_out", b->name, 7) == 0 ||
+                            strncmp("token_embd.weight", a->name , 17) == 0 ||
+                            strncmp("result_norm", b->name, 11) == 0 ||
+                            strncmp("ffn_gate.weight", a->name + 6, 11) == 0 ||
+                            strncmp("ffn_gate.weight", a->name + 7, 11) == 0 ||
+                            strncmp("ffn_norm", b->name, 8) == 0 ||
+                            strncmp("ffn_up.weight", a->name + 6, 11) == 0 ||
+                            strncmp("ffn_up.weight", a->name + 7, 11) == 0 ||
+                            strncmp("ffn_down.weight", a->name + 6, 11) == 0 ||
+                            strncmp("ffn_down.weight", a->name + 7, 11) == 0 ||
+                            strncmp("ffn_gate_par", b->name, 11) == 0) {
+                            return true;
+                        } else {
+                            return false;
+                        }
+                    default:
+                        return false;
+		}
+	    }  break;
+	case GGML_OP_CPY: {
+				  ggml_type src0_type = op->src[0]->type;
+				  ggml_type src1_type = op->src[1]->type;
+				  if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_F32) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_F16) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_Q8_0) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_Q8_0 && src1_type == GGML_TYPE_F32) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_Q4_0) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_Q4_0 && src1_type == GGML_TYPE_F32) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_Q4_1) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_Q4_1 && src1_type == GGML_TYPE_F32) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_Q5_0) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_Q5_0 && src1_type == GGML_TYPE_F32) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_Q5_1) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_Q5_1 && src1_type == GGML_TYPE_F32) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_IQ4_NL) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_F16 && src1_type == GGML_TYPE_F16) {
+					  return true;
+				  }
+				  if (src0_type == GGML_TYPE_F16 && src1_type == GGML_TYPE_F32) {
+					  return true;
+				  }
+				  if (src0_type == src1_type && ggml_is_contiguous(op->src[0]) &&
+						  ggml_is_contiguous(op->src[1])) {
+					  return true;
+				  }
+				  return false;
+			  } break;
+	case GGML_OP_DUP: {
+				  ggml_type src0_type = op->src[0]->type;
+				  return src0_type != GGML_TYPE_I32 && src0_type != GGML_TYPE_I16;
+			  } break;
+	default:
+			  return false;
+    }
+            
+    
     switch (op->op) {
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {

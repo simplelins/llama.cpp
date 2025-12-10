@@ -16,6 +16,7 @@
 #include "models/models.h"
 
 #include <algorithm>
+#include <random>
 #include <cassert>
 #include <cfloat>
 #include <cstring>
@@ -7438,10 +7439,10 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
         /*.vocab_only                  =*/ false,
-        /*.use_mmap                    =*/ true,
+        /*.use_mmap                    =*/ false,
         /*.use_mlock                   =*/ false,
         /*.check_tensors               =*/ false,
-        /*.use_extra_bufts             =*/ true,
+        /*.use_extra_bufts             =*/ false,
         /*.no_host                     =*/ false,
     };
 
@@ -7753,4 +7754,289 @@ bool llama_model_is_diffusion(const llama_model * model) {
 
 const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_tensor_map(const llama_model * model) {
     return model->tensors_by_name;
+}
+
+static int process_mul_mat_imme(ggml_tensor * weight, ggml_tensor * input, ggml_tensor * result) {
+    ggml_backend_buffer_type_t buft        = ggml_backend_cpu_buffer_type();
+    int                        num_tensors = 8;
+
+    struct ggml_init_params params {
+        /*.mem_size   =*/ggml_tensor_overhead() * num_tensors + ggml_graph_overhead(),
+            /*.mem_buffer =*/NULL,
+            /*.no_alloc   =*/true,
+    };
+    struct ggml_context * ctx0    = ggml_init(params);
+    ggml_tensor *         cpu_w   = ggml_dup_tensor(ctx0, weight);
+    struct ggml_cgraph *  gf      = ggml_new_graph(ctx0);
+    ggml_backend_t        backend = ggml_backend_cpu_init();
+    ggml_backend_buffer_t buf     = ggml_backend_alloc_ctx_tensors_from_buft(ctx0, buft);
+    if (!buf) {
+        LLAMA_LOG_ERROR("%s: failed to allocate buffer for kv cache\n", __func__);
+        return false;
+    }
+    ggml_backend_buffer_clear(buf, 0);
+    // int64_t start = ggml_time_us();
+    ggml_backend_tensor_copy(weight, cpu_w);
+    // LLAMA_LOG_INFO("gpu to sgx time:%d us, data size:%d k{%d, %d,
+    // %d}\n",ggml_time_us()-start,
+    // ggml_nbytes(cpu_w)/1024,cpu_w->ne[0],cpu_w->ne[1],cpu_w->ne[2]);
+    GGML_ASSERT((weight->ne[0] == input->ne[0]) && (input->ne[2] % weight->ne[2] == 0) &&  // verify t0 is broadcastable
+                (input->ne[3] % weight->ne[3] == 0));
+    GGML_ASSERT(!ggml_is_transposed(weight));
+    result->op     = GGML_OP_MUL_MAT;
+    result->src[0] = cpu_w;
+    result->src[1] = input;
+    ggml_build_forward_expand(gf, result);
+    // start = ggml_time_us();
+    ggml_backend_graph_compute(backend, gf);
+    // LLAMA_LOG_INFO("ggml_backend_graph_compute:%d us\n",ggml_time_us()-start);
+    result->op     = GGML_OP_NONE;
+    result->src[0] = nullptr;
+    result->src[1] = nullptr;
+    ggml_free(ctx0);
+    return 0;
+}
+
+void llama_model::init_salt_kv(llama_context_params params) {
+
+    const uint32_t n_embd  = hparams.n_embd;
+    const uint32_t n_layer = hparams.n_layer;
+    const uint32_t n_head_k = hparams.n_embd_head_k;
+    const uint32_t n_head_v = hparams.n_embd_head_v;
+    const int64_t n_embd_head = hparams.n_embd_head_v;
+    uint32_t n_ctx = params.n_ctx == 0 ? hparams.n_ctx_train : params.n_ctx;
+    // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
+    n_ctx = GGML_PAD(n_ctx, 256);
+    uint32_t kv_size = n_ctx;
+    // Estimate memory size
+    size_t overhead = ggml_tensor_overhead();
+    // Existing salts (approximate sizes)
+    size_t size_existing = 15 * n_embd * sizeof(float); 
+    
+    // OutAttnMult salts
+    size_t size_outattn = n_embd_head * kv_size * hparams.n_head(0) * sizeof(float) * 3;
+
+    size_t total_size = n_layer * (20 * overhead + size_existing + size_outattn) + 1024*1024*64; // 64MB buffer for safety
+
+    LLAMA_LOG_INFO("%s: initializing salt tensors with n_ctx=%d padding ctx=%d buffer size = %.2f MiB...\n", __func__, params.n_ctx, n_ctx, total_size / (1024.0 * 1024.0));
+    // create a context for each buffer type
+    std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
+    ggml_backend_buffer_type_t                           cpu_buft = ggml_backend_cpu_buffer_type();
+    auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
+        auto it = ctx_map.find(buft);
+        if (it == ctx_map.end()) {
+            ggml_init_params params = {
+                /*.mem_size   =*///size_t(32u * n_layer * ggml_tensor_overhead()),
+                total_size,
+                /*.mem_buffer =*/NULL,
+                /*.no_alloc   =*/true,
+            };
+
+            ggml_context * ctx = ggml_init(params);
+            if (!ctx) {
+                return nullptr;
+            }
+
+            ctx_map[buft] = ctx;
+            // ctxs.emplace_back(ctx);
+
+            return ctx;
+        }
+        return it->second;
+    };
+    std::mt19937 rng(1337);
+    std::uniform_real_distribution<float> dist(-0.5f, 0.9f);
+    std::uniform_real_distribution<float> dist_pos(1.0f, 2.0f);
+
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        // [TAG_V_CACHE_VARIABLE]
+        // const uint32_t n_embd_k_gqa =            hparams.n_embd_k_gqa(il);
+        // const uint32_t n_embd_v_gqa = params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
+        ggml_context * ctx = ctx_for_buft(cpu_buft);
+        auto & layer = layers[il];
+
+        // --- Existing Salts ---
+        layer.salt_r   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+        layer.salt_rwq = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, layer.wq->ne[1]);
+        layer.salt_rwk = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, layer.wk->ne[1]);
+        layer.salt_rwv = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, layer.wv->ne[1]);
+        
+        ggml_format_name(layer.salt_r, "salt_r_%d", il);
+        ggml_format_name(layer.salt_rwq, "salt_rwq_%d", il);
+        ggml_format_name(layer.salt_rwk, "salt_rwk_%d", il);
+        ggml_format_name(layer.salt_rwv, "salt_rwv_%d", il);
+
+        // FFN salts
+        layer.salt_ffn_gate_up = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+        layer.salt_ffn_gate_prod = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, layer.ffn_gate->ne[1]);
+        layer.salt_ffn_up_prod = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, layer.ffn_up->ne[1]);
+        
+        ggml_format_name(layer.salt_ffn_gate_up, "salt_ffn_gate_up_%d", il);
+        ggml_format_name(layer.salt_ffn_gate_prod, "salt_ffn_gate_prod_%d", il);
+        ggml_format_name(layer.salt_ffn_up_prod, "salt_ffn_up_prod_%d", il);
+
+        layer.salt_ffn_down = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, layer.ffn_down->ne[0]);
+        layer.salt_ffn_down_prod = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, layer.ffn_down->ne[1]);
+        
+        ggml_format_name(layer.salt_ffn_down, "salt_ffn_down_%d", il);
+        ggml_format_name(layer.salt_ffn_down_prod, "salt_ffn_down_prod_%d", il);
+
+        layer.salt_attn_output = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, layer.wo->ne[0]);
+        layer.salt_attn_output_prod = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, layer.wo->ne[1]);
+        
+        ggml_format_name(layer.salt_attn_output, "salt_attn_output_%d", il);
+        ggml_format_name(layer.salt_attn_output_prod, "salt_attn_output_prod_%d", il);
+
+        layer.salt_token_embd = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, output->ne[0]);
+        layer.salt_token_embd_prod = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, output->ne[1]);
+        
+        ggml_format_name(layer.salt_token_embd, "salt_token_embd_%d", il);
+        ggml_format_name(layer.salt_token_embd_prod, "salt_token_embd_prod_%d", il);
+
+
+
+        // --- OutAttnMult Salts ---
+        layer.salt_rq = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd_head, kv_size, hparams.n_head(il));
+        layer.salt_rk = ggml_new_tensor_3d(ctx, params.type_k, n_embd_head, kv_size, hparams.n_head_kv(il));; // [head_dim, n_ctx]
+        layer.salt_rv = ggml_new_tensor_3d(ctx, params.type_v, n_embd_head, kv_size, hparams.n_head_kv(il)); // [head_dim, n_ctx]
+        
+        layer.salt_a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        layer.salt_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        
+        layer.perm_q = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2 * n_ctx);
+        layer.perm_k = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2 * n_ctx);
+
+        ggml_format_name(layer.salt_rq, "salt_rq_%d", il);
+        ggml_format_name(layer.salt_rk, "salt_rk_%d", il);
+        ggml_format_name(layer.salt_rv, "salt_rv_%d", il);
+        ggml_format_name(layer.salt_a, "salt_a_%d", il);
+        ggml_format_name(layer.salt_b, "salt_b_%d", il);
+        ggml_format_name(layer.perm_q, "perm_q_%d", il);
+        ggml_format_name(layer.perm_k, "perm_k_%d", il);
+    }
+
+    // allocate tensors and initialize the buffers to avoid NaNs in the padding
+    for (auto it : ctx_map) {
+        auto * buft = it.first;
+        auto * ctx  = it.second;
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        if (!buf) {
+            LLAMA_LOG_ERROR("%s: failed to allocate buffer for kv cache\n", __func__);
+            return;
+        }
+        ggml_backend_buffer_clear(buf, 0);
+        LLAMA_LOG_INFO("%s: %10s salt buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf),
+                       ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0);
+        std::vector<ggml_backend_buffer_ptr> bufs;
+        // bufs.emplace_back((ggml_backend_buffer *)buft);
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+    }
+
+    for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+        auto &  layer  = layers[il];
+        // Initialize existing salts with random values
+        auto init_tensor_rand = [&](ggml_tensor * t) {
+            if (t->type == GGML_TYPE_F32)
+            {
+                float * data = (float *) t->data;
+                for (int i = 0; i < ggml_nelements(t); ++i) {
+                    data[i] = dist(rng);
+                }
+            }else if (t->type == GGML_TYPE_F16)
+            {
+                ggml_fp16_t * data = (ggml_fp16_t *) t->data;
+                for (int i = 0; i < ggml_nelements(t); ++i) {
+                    data[i] = ggml_fp32_to_fp16( dist(rng) );
+                }
+            }else if (t->type == GGML_TYPE_BF16)
+            {
+                ggml_bf16_t * data = (ggml_bf16_t *) t->data;
+                for (int i = 0; i < ggml_nelements(t); ++i) {
+                    data[i] = ggml_fp32_to_bf16( dist(rng) );
+                }
+            }else if (t->type == GGML_TYPE_F64)
+            {
+                double * data = (double *) t->data;
+                for (int i = 0; i < ggml_nelements(t); ++i) {
+                    data[i] = dist(rng);
+                }
+            }else
+            {
+                GGML_ABORT("Unsupported tensor type for salt initialization");
+            }
+        };
+        // Initialize R        
+        init_tensor_rand(layer.salt_r);
+        process_mul_mat_imme(layer.wq, layer.salt_r, layer.salt_rwq);
+        process_mul_mat_imme(layer.wk, layer.salt_r, layer.salt_rwk);
+        process_mul_mat_imme(layer.wv, layer.salt_r, layer.salt_rwv);
+
+        // Init scalars
+        ((float*)layer.salt_a->data)[0] = dist_pos(rng);
+        ((float*)layer.salt_b->data)[0] = dist_pos(rng);
+        
+        // Init permutations
+        auto init_perm = [&](ggml_tensor * t) {
+            int32_t * data = (int32_t *) t->data;
+            int n = ggml_nelements(t);
+            for (int i = 0; i < n; ++i) data[i] = i;
+            std::shuffle(data, data + n, rng);
+        };
+        // init_perm(layer.perm_q);
+        // init_perm(layer.perm_k);
+        // Initialize OutAttnMult salts
+        init_tensor_rand(layer.salt_rq);
+        init_tensor_rand(layer.salt_rk);
+        init_tensor_rand(layer.salt_rv);
+        
+        // float * a_data = (float *) layer.salt_a->data;
+        // a_data[0] = ((float) rand() / RAND_MAX) + 1.0f; // Avoid 0
+        
+        // float * b_data = (float *) layer.salt_b->data;
+        // b_data[0] = ((float) rand() / RAND_MAX) + 1.0f; // Avoid 0
+        
+        // int32_t * perm_q_data = (int32_t *) layer.perm_q->data;
+        // for (uint32_t i = 0; i < 2 * hparams.n_embd_head_k; ++i) perm_q_data[i] = i;
+        // // Shuffle
+        // for (uint32_t i = 0; i < 2 * hparams.n_embd_head_k; ++i) {
+        //     uint32_t j = rand() % (2 * hparams.n_embd_head_k);
+        //     std::swap(perm_q_data[i], perm_q_data[j]);
+        // }
+        
+        // int32_t * perm_k_data = (int32_t *) layer.perm_k->data;
+        // for (uint32_t i = 0; i < 2 * hparams.n_embd_head_k; ++i) perm_k_data[i] = i;
+        // // Shuffle
+        // for (uint32_t i = 0; i < 2 * hparams.n_embd_head_k; ++i) {
+        //     uint32_t j = rand() % (2 * hparams.n_embd_head_k);
+        //     std::swap(perm_k_data[i], perm_k_data[j]);
+        // }
+
+        // Initialize FFN salt matrices
+        // Shared salt for ffn_gate and ffn_up
+        init_tensor_rand(layer.salt_ffn_gate_up);
+        // Calculate salt_ffn_gate_up * ffn_gate
+        if (layer.ffn_gate) {
+            process_mul_mat_imme(layer.ffn_gate, layer.salt_ffn_gate_up, layer.salt_ffn_gate_prod);
+        }
+        // Calculate salt_ffn_gate_up * ffn_up
+        if (layer.ffn_up) {
+            process_mul_mat_imme(layer.ffn_up, layer.salt_ffn_gate_up, layer.salt_ffn_up_prod);
+        }
+
+        // Independent salt for ffn_down
+        init_tensor_rand(layer.salt_ffn_down);
+        // Calculate salt_ffn_down * ffn_down
+        process_mul_mat_imme(layer.ffn_down, layer.salt_ffn_down, layer.salt_ffn_down_prod);
+
+        // Independent salt for attn_output
+        init_tensor_rand(layer.salt_attn_output);
+
+        // Independent salt for token embedding, only for the first layer because it's uesed on finish
+        if (il == 0) {
+            init_tensor_rand(layer.salt_token_embd);
+            // Calculate salt_token_embd * token_embd
+            process_mul_mat_imme(output, layer.salt_token_embd, layer.salt_token_embd_prod);
+        }
+    }
 }

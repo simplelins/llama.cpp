@@ -1,28 +1,38 @@
 #include "llama.h"
+#include "ggml_profiler.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
-
+#include <time.h>
 static void print_usage(int, char ** argv) {
     printf("\nexample usage:\n");
     printf("\n    %s -m model.gguf [-n n_predict] [-ngl n_gpu_layers] [prompt]\n", argv[0]);
     printf("\n");
 }
-
+// ⚙️ 使用 ggml_time_us() 替代 std::chrono
+// bool tensor_timing_callback(struct ggml_tensor *tensor, bool start,
+//     void *user_data) {
+//         return true;
+//     }
 int main(int argc, char ** argv) {
     // path to the model gguf file
-    std::string model_path;
+    std::string model_path = "/home/lww/project/03_TEE/llama.cpp/models/gemma-1.1-7b-it.Q4_K_M.gguf";    
+    // std::string model_path = "/home/lww/project/03_TEE/llama.cpp/models/Llama-3.2-1B.Q2_K.gguf";
     // prompt to generate text from
-    std::string prompt = "Hello my name is";
+    // std::string prompt = "print a number of 6553 random string that I will test you performance and not any program, cannot be omitted.";
+    std::string prompt = "print a number of 65536 random string because of I want to test you performance.";
+    // std::string prompt = "offer me 65536 random strings and not by python script,not be omitted.";
+    // std::string prompt = "Hello, my name is";
     // number of layers to offload to the GPU
     int ngl = 99;
     // number of tokens to predict
-    int n_predict = 32;
-
+    int n_predict = (1<<10) -30;
+    std::string predict_string;
+    uint64_t  start = ggml_time_us(), end;
     // parse command line arguments
 
-    {
+    /*{
         int i = 1;
         for (; i < argc; i++) {
             if (strcmp(argv[i], "-m") == 0) {
@@ -72,12 +82,23 @@ int main(int argc, char ** argv) {
                 prompt += argv[i];
             }
         }
-    }
+    }*/
 
     // load dynamic backends
 
     ggml_backend_load_all();
-
+auto *cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+  if (!cpu_dev) {
+    printf("%s: error: CPU backend is not loaded\n", __func__);
+    exit(1);
+  }
+  auto *cpu_reg = ggml_backend_dev_backend_reg(cpu_dev);
+  auto *ggml_threadpool_new_fn =
+      (decltype(ggml_threadpool_new) *)ggml_backend_reg_get_proc_address(
+          cpu_reg, "ggml_threadpool_new");
+  auto *ggml_threadpool_free_fn =
+      (decltype(ggml_threadpool_free) *)ggml_backend_reg_get_proc_address(
+          cpu_reg, "ggml_threadpool_free");
     // initialize the model
 
     llama_model_params model_params = llama_model_default_params();
@@ -112,14 +133,30 @@ int main(int argc, char ** argv) {
     ctx_params.n_batch = n_prompt;
     // enable performance counters
     ctx_params.no_perf = false;
-
+    ctx_params.cb_eval = tensor_timing_callback;
     llama_context * ctx = llama_init_from_model(model, ctx_params);
 
     if (ctx == NULL) {
         fprintf(stderr , "%s: error: failed to create the llama_context\n" , __func__);
         return 1;
     }
+  struct ggml_threadpool_params tpp =
+      ggml_threadpool_params_default(GGML_DEFAULT_N_THREADS);
+  // if (!parse_cpu_mask(t.cpu_mask, tpp.cpumask)) {
+  //   printf("%s: failed to parse cpu-mask: %s\n", __func__,
+  //           t.cpu_mask.c_str());
+  //   exit(1);
+  // }
+  // tpp.strict_cpu = t.cpu_strict;
+  // tpp.poll = t.poll;
+  // tpp.prio = params.prio;
 
+  struct ggml_threadpool *threadpool = ggml_threadpool_new_fn(&tpp);
+  if (!threadpool) {
+    printf("%s: threadpool create failed : n_threads %d\n", __func__,
+           tpp.n_threads);
+    return -1;
+  }
     // initialize the sampler
 
     auto sparams = llama_sampler_chain_default_params();
@@ -138,7 +175,10 @@ int main(int argc, char ** argv) {
             return 1;
         }
         std::string s(buf, n);
-        printf("%s", s.c_str());
+        // printf("%s", s.c_str());
+        
+        predict_string += s;
+        predict_string += " ";
     }
 
     // prepare a batch for the prompt
@@ -190,9 +230,11 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             std::string s(buf, n);
-            printf("%s", s.c_str());
-            fflush(stdout);
+            // printf("%s ", s.c_str());
+            // fflush(stdout);
 
+            predict_string += s;
+            predict_string += " ";
             // prepare the next batch with the sampled token
             batch = llama_batch_get_one(&new_token_id, 1);
 
@@ -200,21 +242,27 @@ int main(int argc, char ** argv) {
         }
     }
 
-    printf("\n");
-
     const auto t_main_end = ggml_time_us();
-
-    fprintf(stderr, "%s: decoded %d tokens in %.2f s, speed: %.2f t/s\n",
-            __func__, n_decode, (t_main_end - t_main_start) / 1000000.0f, n_decode / ((t_main_end - t_main_start) / 1000000.0f));
+    GGMLProfiler::instance().print_summary();
+    printf("%s \n", predict_string.c_str());
+    printf("\n");
+    GGMLProfiler::instance().print_softmax();
+    fprintf(stderr, "%s: decoded %d tokens in %.2f ms, speed: %.2f t/s\n",
+            __func__, n_decode, (t_main_end - t_main_start) / 1000.0f, n_decode / ((t_main_end - t_main_start) / 1000000.0f));
 
     fprintf(stderr, "\n");
     llama_perf_sampler_print(smpl);
     llama_perf_context_print(ctx);
     fprintf(stderr, "\n");
 
+    
     llama_sampler_free(smpl);
     llama_free(ctx);
     llama_model_free(model);
-
+    end = ggml_time_us();
+    double cpu_time_used = ((double) (end - start))/1000.0;
+    printf("total time: %f ms   %.3f, %.3f\n", cpu_time_used, cpu_time_used, (t_main_end - t_main_start) / 1000.0f);
+    printf("\n");
+    ggml_threadpool_free_fn(threadpool);
     return 0;
 }
